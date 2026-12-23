@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+plugin_dir=$(dirname "$(dirname "${BASH_SOURCE[0]}")")
+source "${plugin_dir}/lib/utils.bash"
+
+[ "$ASDF_INSTALL_TYPE" = "version" ] || fail "Only release versions are supported."
+version="$ASDF_INSTALL_VERSION"
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "Invalid version: $version"
+
+host=$(blood_host)
+archive="blood-$version-$host.tar.gz"
+url="$GH_REPO/releases/download/v$version"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/asdf-blood.XXXXXX")
+trap 'find -P "$stage" -type d -exec chmod u+w {} + 2>/dev/null || :; rm -rf "$stage"' EXIT
+
+printf 'Downloading Blood %s (%s)...\n' "$version" "$host"
+curl -fsSL "$url/$archive" -o "$stage/$archive"
+curl -fsSL "$url/SHA256SUMS.txt" -o "$stage/SHA256SUMS.txt"
+
+expected=$(awk -v name="$archive" '
+	$2 == name || $2 == "*" name {
+		digest = tolower($1)
+		if (length(digest) != 64 || digest ~ /[^0-9a-f]/ || (found && found != digest)) exit 1
+		found = digest
+	}
+	END { if (found) print found; else exit 1 }
+' "$stage/SHA256SUMS.txt") || fail "Invalid or missing checksum for $archive."
+if command -v sha256sum >/dev/null 2>&1; then
+	actual=$(sha256sum "$stage/$archive" | awk '{print tolower($1)}')
+elif command -v shasum >/dev/null 2>&1; then
+	actual=$(shasum -a 256 "$stage/$archive" | awk '{print tolower($1)}')
+else
+	fail "sha256sum or shasum is required."
+fi
+[ "$actual" = "$expected" ] || fail "SHA-256 mismatch for $archive."
+
+validate_blood_archive "$stage/$archive" "$stage/entries" "$stage/details"
+mkdir "$stage/unpacked"
+tar -xzf "$stage/$archive" -C "$stage/unpacked"
+[[ -f "$stage/unpacked/blood" && -x "$stage/unpacked/blood" ]] || fail "Release archive has no executable blood."
+[ -s "$stage/unpacked/std-store/sysroot.k2" ] || fail "Release archive has no standard library."
+
+version_output=$(
+	unset BLOOD_DB BLOOD_HOME BLOOD_STD_STORE
+	export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off
+	"$stage/unpacked/blood" --version
+) || fail "Downloaded Blood executable could not run."
+case "$version_output" in
+"blood $version" | "blood $version "*) ;;
+*) fail "Downloaded Blood executable reports an unexpected version." ;;
+esac
+
+if [ -d "$ASDF_DOWNLOAD_PATH" ]; then
+	rmdir "$ASDF_DOWNLOAD_PATH" || fail "Download directory is not empty."
+fi
+mv "$stage/unpacked" "$ASDF_DOWNLOAD_PATH"
